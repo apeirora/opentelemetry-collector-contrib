@@ -63,8 +63,25 @@ verify/dead_letter:
     enabled: true
     storage: file_storage
     key_prefix: audit_verify_dlq/
+    include_record: true
+    max_entry_size_bytes: 1048576
     reasons:
       - integrity_mismatch
       - missing_integrity_value
-    partition_by_stream: true
     fail_on_storage_error: true
+
+# Dead-letter queue with partitioned keys, one entry per record id, a metadata
+# index, and removal of entries older than 72h.
+verify/dead_letter_storage_options:
+  failure_mode: mark
+  key_source:
+    type: file
+    file:
+      hmac_key: /etc/otelcol/hmac.key
+  dead_letter:
+    enabled: true
+    storage: file_storage
+    partition_by_stream: true
+    deduplicate_by_record_id: true
+    maintain_index: true
+    ttl: 72h

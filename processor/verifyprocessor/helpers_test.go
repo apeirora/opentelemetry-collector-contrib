@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/collector/component"
+	"go.opentelemetry.io/collector/confmap/confmaptest"
 	"go.opentelemetry.io/collector/consumer/consumertest"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/processor/processortest"
@@ -101,29 +102,160 @@ func TestConfigValidate(t *testing.T) {
 	})
 
 	t.Run("dead letter defaults and modes", func(t *testing.T) {
+		cfg := createDefaultConfig().(*Config)
+		cfg.KeySource = KeySourceConfig{Type: keySourceEnv, Env: &EnvKeyConfig{HMACKey: "k"}}
+		cfg.DeadLetter.Enabled = true
+		cfg.DeadLetter.StorageID = new(component.MustNewID("file"))
+		cfg.DeadLetter.FailureModes = []string{failureModeStrict, failureModeDrop}
+		require.NoError(t, cfg.Validate())
+		assert.Equal(t, defaultDeadLetterKeyPrefix, cfg.DeadLetter.KeyPrefix)
+		assert.Equal(t, defaultMaxEntrySizeBytes, cfg.DeadLetter.MaxEntrySizeBytes)
+	})
+
+	t.Run("dead letter zero size rejected", func(t *testing.T) {
 		cfg := &Config{
 			KeySource: KeySourceConfig{Type: keySourceEnv, Env: &EnvKeyConfig{HMACKey: "k"}},
 			DeadLetter: DeadLetterConfig{
-				Enabled:      true,
-				StorageID:    component.MustNewID("file"),
-				FailureModes: []string{failureModeStrict, failureModeDrop},
+				Enabled:   true,
+				StorageID: new(component.MustNewID("file")),
 			},
 		}
+		assert.ErrorIs(t, cfg.Validate(), errInvalidDeadLetterSize)
+	})
+
+	t.Run("dead letter invalid size", func(t *testing.T) {
+		cfg := &Config{
+			KeySource: KeySourceConfig{Type: keySourceEnv, Env: &EnvKeyConfig{HMACKey: "k"}},
+			DeadLetter: DeadLetterConfig{
+				Enabled:           true,
+				StorageID:         new(component.MustNewID("file")),
+				MaxEntrySizeBytes: -1,
+			},
+		}
+		assert.ErrorIs(t, cfg.Validate(), errInvalidDeadLetterSize)
+	})
+
+	t.Run("dead letter size below minimum", func(t *testing.T) {
+		cfg := &Config{
+			KeySource: KeySourceConfig{Type: keySourceEnv, Env: &EnvKeyConfig{HMACKey: "k"}},
+			DeadLetter: DeadLetterConfig{
+				Enabled:           true,
+				StorageID:         new(component.MustNewID("file")),
+				MaxEntrySizeBytes: minEntrySizeBytes - 1,
+			},
+		}
+		assert.ErrorIs(t, cfg.Validate(), errInvalidDeadLetterSize)
+	})
+
+	t.Run("dead letter unknown reason", func(t *testing.T) {
+		cfg := &Config{
+			KeySource: KeySourceConfig{Type: keySourceEnv, Env: &EnvKeyConfig{HMACKey: "k"}},
+			DeadLetter: DeadLetterConfig{
+				Enabled:           true,
+				StorageID:         new(component.MustNewID("file")),
+				MaxEntrySizeBytes: defaultMaxEntrySizeBytes,
+				Reasons:           []string{"nope"},
+			},
+		}
+		assert.ErrorIs(t, cfg.Validate(), errInvalidDeadLetterReason)
+	})
+
+	t.Run("dead letter storage options accepted", func(t *testing.T) {
+		cfg := createDefaultConfig().(*Config)
+		cfg.KeySource = KeySourceConfig{Type: keySourceEnv, Env: &EnvKeyConfig{HMACKey: "k"}}
+		cfg.DeadLetter.Enabled = true
+		cfg.DeadLetter.StorageID = new(component.MustNewID("file"))
+		cfg.DeadLetter.TTL = time.Hour
+		cfg.DeadLetter.DeduplicateByRecordID = true
+		cfg.DeadLetter.MaintainIndex = true
+		cfg.DeadLetter.PartitionByStream = true
 		require.NoError(t, cfg.Validate())
-		assert.Equal(t, defaultDeadLetterKeyPrefix, cfg.DeadLetter.KeyPrefix)
+	})
+
+	t.Run("dead letter ttl boundaries", func(t *testing.T) {
+		cfg := createDefaultConfig().(*Config)
+		cfg.KeySource = KeySourceConfig{Type: keySourceEnv, Env: &EnvKeyConfig{HMACKey: "k"}}
+		cfg.DeadLetter.Enabled = true
+		cfg.DeadLetter.StorageID = new(component.MustNewID("file"))
+
+		for _, ttl := range []time.Duration{0, minDeadLetterTTL, 24 * time.Hour} {
+			cfg.DeadLetter.TTL = ttl
+			require.NoError(t, cfg.Validate(), ttl.String())
+		}
+		for _, ttl := range []time.Duration{-time.Second, time.Nanosecond, minDeadLetterTTL - 1} {
+			cfg.DeadLetter.TTL = ttl
+			assert.ErrorIs(t, cfg.Validate(), errInvalidDeadLetterTTL, ttl.String())
+		}
+	})
+
+	t.Run("dead letter options ignored when disabled", func(t *testing.T) {
+		cfg := &Config{
+			KeySource:  KeySourceConfig{Type: keySourceEnv, Env: &EnvKeyConfig{HMACKey: "k"}},
+			DeadLetter: DeadLetterConfig{TTL: time.Second, PartitionByStream: true},
+		}
+		require.NoError(t, cfg.Validate())
 	})
 
 	t.Run("dead letter invalid mode", func(t *testing.T) {
 		cfg := &Config{
 			KeySource: KeySourceConfig{Type: keySourceEnv, Env: &EnvKeyConfig{HMACKey: "k"}},
 			DeadLetter: DeadLetterConfig{
-				Enabled:      true,
-				StorageID:    component.MustNewID("file"),
-				FailureModes: []string{"pass"},
+				Enabled:           true,
+				StorageID:         new(component.MustNewID("file")),
+				MaxEntrySizeBytes: defaultMaxEntrySizeBytes,
+				FailureModes:      []string{"pass"},
 			},
 		}
 		assert.ErrorIs(t, cfg.Validate(), errInvalidDeadLetterMode)
 	})
+}
+
+func TestDeadLetterConfigFromYAML(t *testing.T) {
+	cm, err := confmaptest.LoadConf(filepath.Join("testdata", "config.yaml"))
+	require.NoError(t, err)
+	sub, err := cm.Sub("verify/dead_letter")
+	require.NoError(t, err)
+	cfg := createDefaultConfig().(*Config)
+	require.NoError(t, sub.Unmarshal(cfg))
+	require.NoError(t, cfg.Validate())
+
+	require.NotNil(t, cfg.DeadLetter.StorageID)
+	assert.Equal(t, component.MustNewID("file_storage"), *cfg.DeadLetter.StorageID)
+	assert.Equal(t, "audit_verify_dlq/", cfg.DeadLetter.KeyPrefix)
+	assert.Equal(t, 1048576, cfg.DeadLetter.MaxEntrySizeBytes)
+	assert.Equal(t, []string{reasonIntegrityMismatch, reasonMissingIntegrityValue}, cfg.DeadLetter.Reasons)
+	require.NotNil(t, cfg.DeadLetter.FailOnStorageError)
+	assert.True(t, *cfg.DeadLetter.FailOnStorageError)
+	assert.Equal(t, failureModeMark, cfg.FailureMode)
+	assert.False(t, cfg.DeadLetter.PartitionByStream)
+	assert.False(t, cfg.DeadLetter.DeduplicateByRecordID)
+	assert.False(t, cfg.DeadLetter.MaintainIndex)
+	assert.Zero(t, cfg.DeadLetter.TTL)
+}
+
+func TestDeadLetterStorageOptionsFromYAML(t *testing.T) {
+	cm, err := confmaptest.LoadConf(filepath.Join("testdata", "config.yaml"))
+	require.NoError(t, err)
+	sub, err := cm.Sub("verify/dead_letter_storage_options")
+	require.NoError(t, err)
+	cfg := createDefaultConfig().(*Config)
+	require.NoError(t, sub.Unmarshal(cfg))
+	require.NoError(t, cfg.Validate())
+
+	assert.True(t, cfg.DeadLetter.PartitionByStream)
+	assert.True(t, cfg.DeadLetter.DeduplicateByRecordID)
+	assert.True(t, cfg.DeadLetter.MaintainIndex)
+	assert.Equal(t, 72*time.Hour, cfg.DeadLetter.TTL)
+}
+
+func TestDeadLetterInvalidTTLFromYAML(t *testing.T) {
+	cm, err := confmaptest.LoadConf(filepath.Join("testdata", "config_invalid.yaml"))
+	require.NoError(t, err)
+	sub, err := cm.Sub("verify/bad_dead_letter_ttl")
+	require.NoError(t, err)
+	cfg := createDefaultConfig().(*Config)
+	require.NoError(t, sub.Unmarshal(cfg))
+	assert.ErrorIs(t, cfg.Validate(), errInvalidDeadLetterTTL)
 }
 
 func TestFactoryAndProviderErrors(t *testing.T) {
@@ -152,10 +284,10 @@ func TestFactoryAndProviderErrors(t *testing.T) {
 	cfg = factory.CreateDefaultConfig().(*Config)
 	cfg.KeySource = KeySourceConfig{Type: keySourceFile, File: &FileKeyConfig{HMACKey: "testdata/dev_hmac_key.txt"}}
 	cfg.DeadLetter.Enabled = true
-	cfg.DeadLetter.StorageID = component.MustNewID("file")
+	cfg.DeadLetter.StorageID = new(component.MustNewID("file"))
 	proc, err := factory.CreateLogs(t.Context(), settings, cfg, consumertest.NewNop())
 	require.NoError(t, err)
-	require.NoError(t, proc.Start(t.Context(), nil))
+	require.Error(t, proc.Start(t.Context(), nil))
 	require.NoError(t, proc.Shutdown(t.Context()))
 }
 
