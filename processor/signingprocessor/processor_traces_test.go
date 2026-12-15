@@ -166,7 +166,8 @@ func TestSignedSpanDetectsTampering(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			p, prov, _ := newTestTracesProcessor(t)
 			span := newTestSpan(ptrace.NewScopeSpans())
-			require.NoError(t, p.processSpan(span))
+			_, err := p.processSpan(t.Context(), span)
+			require.NoError(t, err)
 
 			mutate(span)
 			assert.Error(t, verifySpan(t, span, &prov.key.PublicKey))
@@ -183,7 +184,8 @@ func TestSignedSpanUint64Timestamps(t *testing.T) {
 			span.SetEndTimestamp(timestamp)
 			span.Events().At(0).SetTimestamp(timestamp)
 
-			require.NoError(t, p.processSpan(span))
+			_, err := p.processSpan(t.Context(), span)
+			require.NoError(t, err)
 			require.NoError(t, verifySpan(t, span, &prov.key.PublicKey))
 		})
 	}

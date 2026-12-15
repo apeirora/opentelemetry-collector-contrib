@@ -6,6 +6,7 @@ package signingprocessor // import "github.com/open-telemetry/opentelemetry-coll
 import (
 	"crypto"
 	"errors"
+	"fmt"
 
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/config/configopaque"
@@ -22,21 +23,34 @@ const (
 	AlgorithmEdDSA      = "EdDSA"
 	AlgorithmHMACSHA256 = "HMAC-SHA256"
 
-	KeySourceK8sSecret = "k8s_secret"
-	KeySourceEnv       = "env"
-	KeySourceFile      = "file"
-	KeySourceBao       = "bao"
+	KeySourceK8sSecret    = "k8s_secret"
+	KeySourceEnv          = "env"
+	KeySourceFile         = "file"
+	KeySourceBao          = "bao"
+	KeySourceCryptoBroker = "crypto_broker"
 
 	CertificateRefFingerprint = "fingerprint"
 	CertificateRefFull        = "full"
+
+	SignatureFormatRAW = "RAW"
+	SignatureFormatDER = "DER"
+	SignatureFormatPEM = "PEM"
+	SignatureFormatCMS = "CMS"
 )
 
 var (
-	errInvalidAlgorithm       = errors.New("algorithm must be RS256, RS512, ES256, EdDSA, or HMAC-SHA256")
-	errInvalidKeySourceType   = errors.New("key_source.type must be k8s_secret, env, file, or bao")
-	errMissingKeySourceConfig = errors.New("key_source config block is missing for the specified type")
-	errInvalidCertificateRef  = errors.New("certificate_ref must be fingerprint or full")
-	errHMACNoCertRef          = errors.New("certificate_ref must not be set for HMAC-SHA256 (symmetric algorithm has no certificate)")
+	errInvalidAlgorithm             = errors.New("algorithm must be RS256, RS512, ES256, EdDSA, or HMAC-SHA256")
+	errInvalidKeySourceType         = errors.New("key_source.type must be k8s_secret, env, file, bao, or crypto_broker")
+	errMissingKeySourceConfig       = errors.New("key_source config block is missing for the specified type")
+	errInvalidCertificateRef        = errors.New("certificate_ref must be fingerprint or full")
+	errHMACNoCertRef                = errors.New("certificate_ref must not be set for HMAC-SHA256 (symmetric algorithm has no certificate)")
+	errCryptoBrokerAlgorithm        = errors.New("algorithm must be empty for key_source.type crypto_broker")
+	errCryptoBrokerSignatureFormat  = errors.New("key_source.crypto_broker.signature_format must be RAW, DER, PEM, or CMS")
+	errCryptoBrokerCertRef          = errors.New("certificate_ref must be empty when key_source.crypto_broker has no certificate_file")
+	errCryptoBrokerKeyMode          = errors.New("key_source.crypto_broker requires exactly one of private_key_file, key_id, or component_keys")
+	errCryptoBrokerCertificate      = errors.New("key_source.crypto_broker.certificate_file requires private_key_file")
+	errCryptoBrokerComponentKeys    = errors.New("key_source.crypto_broker.component_keys must contain exactly two private keys")
+	errCryptoBrokerComponentKeyFile = errors.New("key_source.crypto_broker.component_keys.private_key_file is required")
 )
 
 type Config struct {
@@ -50,11 +64,30 @@ type Config struct {
 }
 
 type KeySourceConfig struct {
-	Type      string           `mapstructure:"type"`
-	Env       *EnvKeyConfig    `mapstructure:"env"`
-	File      *FileKeyConfig   `mapstructure:"file"`
-	K8sSecret *K8sSecretConfig `mapstructure:"k8s_secret"`
-	Bao       *BaoKeyConfig    `mapstructure:"bao"`
+	Type         string              `mapstructure:"type"`
+	Env          *EnvKeyConfig       `mapstructure:"env"`
+	File         *FileKeyConfig      `mapstructure:"file"`
+	K8sSecret    *K8sSecretConfig    `mapstructure:"k8s_secret"`
+	Bao          *BaoKeyConfig       `mapstructure:"bao"`
+	CryptoBroker *CryptoBrokerConfig `mapstructure:"crypto_broker"`
+}
+
+// CryptoBrokerConfig configures signing through a Crypto Broker sidecar.
+// The profile in Profiles.yaml selects the algorithm. Exactly one of
+// PrivateKeyFile, KeyID, or ComponentKeys must be set.
+type CryptoBrokerConfig struct {
+	Profile         string                  `mapstructure:"profile"`
+	SignatureFormat string                  `mapstructure:"signature_format"`
+	PrivateKeyFile  string                  `mapstructure:"private_key_file"`
+	CertificateFile string                  `mapstructure:"certificate_file"`
+	KeyID           string                  `mapstructure:"key_id"`
+	ComponentKeys   []CryptoBrokerKeyConfig `mapstructure:"component_keys"`
+}
+
+// CryptoBrokerKeyConfig is one private key of a hybrid SignData profile.
+// The traditional key is the first entry and the post-quantum key is the second.
+type CryptoBrokerKeyConfig struct {
+	PrivateKeyFile string `mapstructure:"private_key_file"`
 }
 
 // SecretConfig basic configuration, holds the key material for signing.
@@ -112,6 +145,10 @@ func createDefaultConfig() component.Config {
 }
 
 func (c *Config) Validate() error {
+	if c.KeySource.Type == KeySourceCryptoBroker {
+		return c.validateCryptoBroker()
+	}
+
 	isHMAC := false
 	switch c.Algorithm {
 	case AlgorithmRS256, AlgorithmRS512, AlgorithmES256, AlgorithmEdDSA:
@@ -217,6 +254,72 @@ func (c *Config) Validate() error {
 		return errInvalidKeySourceType
 	}
 
+	return nil
+}
+
+func (c *Config) validateCryptoBroker() error {
+	if c.Algorithm != "" {
+		return errCryptoBrokerAlgorithm
+	}
+	if c.KeySource.CryptoBroker == nil {
+		return errMissingKeySourceConfig
+	}
+	cb := c.KeySource.CryptoBroker
+	if cb.Profile == "" {
+		return errors.New("key_source.crypto_broker.profile is required")
+	}
+	if len(cb.Profile) > cryptoBrokerProfileMaxLen {
+		return fmt.Errorf("key_source.crypto_broker.profile exceeds maximum of %d bytes", cryptoBrokerProfileMaxLen)
+	}
+	if cb.SignatureFormat == "" {
+		cb.SignatureFormat = SignatureFormatRAW
+	}
+	switch cb.SignatureFormat {
+	case SignatureFormatRAW, SignatureFormatDER, SignatureFormatPEM, SignatureFormatCMS:
+	default:
+		return errCryptoBrokerSignatureFormat
+	}
+
+	hasRaw := cb.PrivateKeyFile != ""
+	hasKMS := cb.KeyID != ""
+	hasHybrid := len(cb.ComponentKeys) > 0
+	modes := 0
+	if hasRaw {
+		modes++
+	}
+	if hasKMS {
+		modes++
+	}
+	if hasHybrid {
+		modes++
+	}
+	if modes != 1 {
+		return errCryptoBrokerKeyMode
+	}
+	if hasHybrid {
+		if len(cb.ComponentKeys) != 2 {
+			return errCryptoBrokerComponentKeys
+		}
+		for _, key := range cb.ComponentKeys {
+			if key.PrivateKeyFile == "" {
+				return errCryptoBrokerComponentKeyFile
+			}
+		}
+	}
+	if cb.CertificateFile != "" && !hasRaw {
+		return errCryptoBrokerCertificate
+	}
+	if cb.CertificateFile != "" {
+		if c.CertificateRef == "" {
+			c.CertificateRef = defaultCertificateRef
+		} else if c.CertificateRef != CertificateRefFingerprint && c.CertificateRef != CertificateRefFull {
+			return errInvalidCertificateRef
+		}
+		return nil
+	}
+	if c.CertificateRef != "" {
+		return errCryptoBrokerCertRef
+	}
 	return nil
 }
 

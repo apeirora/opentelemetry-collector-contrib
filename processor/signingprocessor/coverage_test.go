@@ -353,6 +353,55 @@ func TestLoadConfig(t *testing.T) {
 			},
 		},
 		{
+			id: component.NewIDWithName(component.MustNewType("signing"), "crypto_broker"),
+			expected: &Config{
+				Algorithm:      "",
+				CertificateRef: "fingerprint",
+				KeySource: KeySourceConfig{
+					Type: KeySourceCryptoBroker,
+					CryptoBroker: &CryptoBrokerConfig{
+						Profile:         "audit-logs",
+						SignatureFormat: SignatureFormatRAW,
+						PrivateKeyFile:  "/etc/otelcol/signing-key.pem",
+						CertificateFile: "/etc/otelcol/signing-cert.pem",
+					},
+				},
+			},
+		},
+		{
+			id: component.NewIDWithName(component.MustNewType("signing"), "crypto_broker_kms"),
+			expected: &Config{
+				Algorithm:      "",
+				CertificateRef: "",
+				KeySource: KeySourceConfig{
+					Type: KeySourceCryptoBroker,
+					CryptoBroker: &CryptoBrokerConfig{
+						Profile:         "audit-logs",
+						SignatureFormat: SignatureFormatRAW,
+						KeyID:           "audit-signing-key",
+					},
+				},
+			},
+		},
+		{
+			id: component.NewIDWithName(component.MustNewType("signing"), "crypto_broker_hybrid"),
+			expected: &Config{
+				Algorithm:      "",
+				CertificateRef: "",
+				KeySource: KeySourceConfig{
+					Type: KeySourceCryptoBroker,
+					CryptoBroker: &CryptoBrokerConfig{
+						Profile:         "audit-logs-hybrid",
+						SignatureFormat: SignatureFormatCMS,
+						ComponentKeys: []CryptoBrokerKeyConfig{
+							{PrivateKeyFile: "/etc/otelcol/ecdsa.pem"},
+							{PrivateKeyFile: "/etc/otelcol/ml-dsa.pem"},
+						},
+					},
+				},
+			},
+		},
+		{
 			id: component.NewIDWithName(component.MustNewType("signing"), "hmac"),
 			expected: &Config{
 				Algorithm:      "HMAC-SHA256",
@@ -391,6 +440,10 @@ func TestLoadConfigInvalid(t *testing.T) {
 		"signing/env_missing_key",
 		"signing/k8s_missing_name",
 		"signing/bao_missing_path",
+		"signing/crypto_broker_missing_profile",
+		"signing/crypto_broker_algorithm_set",
+		"signing/crypto_broker_bad_format",
+		"signing/crypto_broker_cert_with_key_id",
 	}
 
 	for _, id := range invalidIDs {

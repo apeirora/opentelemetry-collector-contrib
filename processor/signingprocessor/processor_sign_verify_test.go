@@ -110,7 +110,7 @@ func TestSignVerifyBasic(t *testing.T) {
 	lr.Attributes().PutStr("audit.action", "LOGIN")
 	lr.Attributes().PutStr("audit.outcome", "success")
 
-	if err := p.processLogRecord(lr); err != nil {
+	if _, err := p.processLogRecord(t.Context(), lr); err != nil {
 		t.Fatalf("processLogRecord: %v", err)
 	}
 
@@ -142,7 +142,7 @@ func TestSignVerifyWithTraceCorrelation(t *testing.T) {
 	lr.Attributes().PutStr("audit.actor.id", "svc-1")
 	lr.Attributes().PutStr("audit.action", "READ")
 
-	if err := p.processLogRecord(lr); err != nil {
+	if _, err := p.processLogRecord(t.Context(), lr); err != nil {
 		t.Fatalf("processLogRecord: %v", err)
 	}
 
@@ -166,7 +166,7 @@ func TestSignVerifyEventName(t *testing.T) {
 	lr.SetTimestamp(pcommon.Timestamp(1714041600000000000))
 	lr.Attributes().PutStr("audit.actor.id", "u1")
 
-	if err := p.processLogRecord(lr); err != nil {
+	if _, err := p.processLogRecord(t.Context(), lr); err != nil {
 		t.Fatalf("processLogRecord: %v", err)
 	}
 
@@ -213,7 +213,7 @@ func TestSignVerifyStructuredBody(t *testing.T) {
 	lr.SetTimestamp(pcommon.Timestamp(1714041600000000000))
 	lr.Attributes().PutStr("audit.action", "DELETE")
 
-	if err := p.processLogRecord(lr); err != nil {
+	if _, err := p.processLogRecord(t.Context(), lr); err != nil {
 		t.Fatalf("processLogRecord: %v", err)
 	}
 

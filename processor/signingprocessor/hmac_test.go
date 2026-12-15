@@ -243,7 +243,7 @@ func TestSignVerifyHMACSHA256(t *testing.T) {
 	lr.SetTimestamp(pcommon.Timestamp(1714041600000000000))
 	lr.Attributes().PutStr("audit.actor.id", "u1")
 
-	if procErr := p.processLogRecord(lr); procErr != nil {
+	if _, procErr := p.processLogRecord(t.Context(), lr); procErr != nil {
 		t.Fatalf("processLogRecord: %v", procErr)
 	}
 
@@ -325,7 +325,7 @@ func TestHMACTamperedPayloadDetected(t *testing.T) {
 	lr.SetEventName("original.event")
 	lr.SetTimestamp(pcommon.Timestamp(2000000))
 
-	if err := p.processLogRecord(lr); err != nil {
+	if _, err := p.processLogRecord(t.Context(), lr); err != nil {
 		t.Fatalf("processLogRecord: %v", err)
 	}
 

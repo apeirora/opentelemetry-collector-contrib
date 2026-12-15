@@ -15,11 +15,16 @@
 // algorithms) are set once per ResourceLogs block on the Resource attributes,
 // after all records in the block have been signed successfully.
 //
-// Supported algorithms: RS256, RS512 (RSA PKCS#1 v1.5), ES256 (ECDSA P-256),
+// Supported local algorithms: RS256, RS512 (RSA PKCS#1 v1.5), ES256 (ECDSA P-256),
 // EdDSA (Ed25519), and HMAC-SHA256.
 //
-// Key material is loaded at startup from one of four sources: local files,
+// Key material is loaded at startup from one of four local sources: local files,
 // environment variables, a Kubernetes Secret, or an OpenBao/Vault KV secret.
-// Each source supports both asymmetric key+certificate pairs and symmetric
+// Each local source supports both asymmetric key+certificate pairs and symmetric
 // HMAC keys via dedicated configuration fields.
+//
+// The crypto_broker key source sends the same canonical payload to a Crypto
+// Broker sidecar SignData API. The broker profile selects the algorithm. The
+// response descriptor is stored on the resource as audit.integrity.algorithm
+// and audit.integrity.profile.
 package signingprocessor // import "github.com/open-telemetry/opentelemetry-collector-contrib/processor/signingprocessor"

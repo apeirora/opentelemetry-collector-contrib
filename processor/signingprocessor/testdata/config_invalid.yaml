@@ -44,6 +44,47 @@ signing/k8s_missing_name:
       certificate: tls.crt
       private_key: tls.key
 
+# crypto_broker — missing profile.
+signing/crypto_broker_missing_profile:
+  algorithm: ""
+  certificate_ref: ""
+  key_source:
+    type: crypto_broker
+    crypto_broker:
+      private_key_file: /etc/otelcol/signing-key.pem
+
+# crypto_broker — algorithm is selected by the profile.
+signing/crypto_broker_algorithm_set:
+  algorithm: RS256
+  certificate_ref: ""
+  key_source:
+    type: crypto_broker
+    crypto_broker:
+      profile: audit-logs
+      private_key_file: /etc/otelcol/signing-key.pem
+
+# crypto_broker — unknown signature format.
+signing/crypto_broker_bad_format:
+  algorithm: ""
+  certificate_ref: ""
+  key_source:
+    type: crypto_broker
+    crypto_broker:
+      profile: audit-logs
+      signature_format: raw
+      private_key_file: /etc/otelcol/signing-key.pem
+
+# crypto_broker — certificate file is only valid with a caller-managed private key.
+signing/crypto_broker_cert_with_key_id:
+  algorithm: ""
+  certificate_ref: ""
+  key_source:
+    type: crypto_broker
+    crypto_broker:
+      profile: audit-logs
+      key_id: audit-signing-key
+      certificate_file: /etc/otelcol/signing-cert.pem
+
 # bao provider — missing secret_path.
 signing/bao_missing_path:
   key_source:

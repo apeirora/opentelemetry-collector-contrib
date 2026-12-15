@@ -96,6 +96,24 @@ processors:
       #   mount_path:  secret
       #   secret_path: signing
       #   hmac_key:    hmac_key             # field value must be standard base64-encoded
+
+      # --- Crypto Broker sidecar ---
+      # The profile in the broker's Profiles.yaml selects the algorithm.
+      # algorithm must be "" because the collector default is RS256.
+      # certificate_ref must be "" unless certificate_file is set.
+      # crypto_broker:
+      #   profile: audit-logs
+      #   signature_format: RAW          # RAW, DER, PEM, or CMS. Default: RAW
+      #   private_key_file: /etc/otelcol/signing-key.pem
+      #   certificate_file: /etc/otelcol/signing-cert.pem
+      #
+      #   # KMS-backed key. Omit private_key_file and certificate_file.
+      #   # key_id: audit-signing-key
+      #
+      #   # Hybrid profile: traditional key, then post-quantum key.
+      #   # component_keys:
+      #   #   - private_key_file: /etc/otelcol/ecdsa.pem
+      #   #   - private_key_file: /etc/otelcol/ml-dsa.pem
 ```
 
 ## Key source providers
@@ -106,6 +124,7 @@ processors:
 | `env` | Holds key material resolved by the collector's confmap layer. Field values must be the actual PEM text or base64-encoded key, typically supplied via `${env:VAR_NAME}` substitution in the collector config. Useful for container deployments where secrets are injected via environment variables. |
 | `k8s_secret` | Reads a Kubernetes Secret by name/namespace via the in-cluster or kubeconfig client. |
 | `bao` | Reads key material from an [OpenBao](https://openbao.org/) (Vault-compatible) secret engine. |
+| `crypto_broker` | Sends each canonical payload to a [Crypto Broker](https://github.com/open-crypto-broker/crypto-broker-documentation) sidecar `SignData` API. The profile selects the algorithm, including post-quantum and hybrid profiles. |
 
 > **Note on the `env` key source:** The `certificate`, `private_key`, and `hmac_key`
 > fields hold the actual PEM text or base64-encoded key material, **not** environment
@@ -128,8 +147,11 @@ processors:
 
 | Attribute                     | Type   | Description                                                                                                                    |
 |-------------------------------|--------|--------------------------------------------------------------------------------------------------------------------------------|
-| `audit.integrity.algorithm`   | string | JWA/IANA algorithm identifier matching the configured `algorithm` field (e.g. `RS256`, `ES256`, `EdDSA`, `HMAC-SHA256`).       |
-| `audit.integrity.certificate` | string | Certificate reference: `sha256:<hex>` fingerprint or full base64 DER, depending on `certificate_ref`. Not set for HMAC-SHA256. |
+| `audit.integrity.algorithm`        | string | JWA/IANA algorithm identifier matching the configured `algorithm` field (e.g. `RS256`, `ES256`, `EdDSA`, `HMAC-SHA256`). For `crypto_broker`, the `algorithm` from the broker `CryptoDescriptor` (for example `RSA` or `ML-DSA-65`). |
+| `audit.integrity.certificate`      | string | Certificate reference: `sha256:<hex>` fingerprint or full base64 DER, depending on `certificate_ref`. Not set for HMAC-SHA256. For `crypto_broker`, set only when `certificate_file` is configured. |
+| `audit.integrity.profile`          | string | Crypto Broker profile name from the `CryptoDescriptor`. Set only for `crypto_broker`. |
+| `audit.integrity.signature_format` | string | Crypto Broker signature encoding: `RAW`, `DER`, `PEM`, or `CMS`. Set only for `crypto_broker`. |
+| `audit.integrity.key_id`           | string | Crypto Broker KMS key identifier. Set only when `key_id` is configured. |
 
 ## Signed log payload
 
@@ -234,4 +256,32 @@ service:
       receivers:  [otlp]
       processors: [signing]
       exporters:  [otlp]
+```
+
+### Crypto Broker
+
+`key_source.type: crypto_broker` keeps the same canonical JSON payload and asks a
+Crypto Broker sidecar to sign it with `SignData`. The collector connects to the
+sidecar Unix socket at `/tmp/open-crypto-broker/crypto-broker-server.sock`. The
+server creates that socket as mode `0600` for uid `1000`, so the collector
+process must run as that user and must share `/tmp/open-crypto-broker` with the
+sidecar.
+
+Set `algorithm: ""`. The profile owns the signing algorithm. Set
+`certificate_ref: ""` unless `certificate_file` is set. `signature_format`
+defaults to `RAW`, which keeps `audit.integrity.value` as standard base64 of
+the signature bytes.
+
+```yaml
+processors:
+  signing:
+    algorithm: ""
+    certificate_ref: fingerprint
+    key_source:
+      type: crypto_broker
+      crypto_broker:
+        profile: audit-logs
+        signature_format: RAW
+        private_key_file: /etc/otelcol/signing-key.pem
+        certificate_file: /etc/otelcol/signing-cert.pem
 ```

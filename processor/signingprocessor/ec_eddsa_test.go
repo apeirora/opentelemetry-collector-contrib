@@ -232,7 +232,7 @@ func TestSignVerifyES256(t *testing.T) {
 	lr.Attributes().PutStr("audit.actor.id", "u1")
 	lr.Attributes().PutStr("audit.action", "LOGIN")
 
-	if err := p.processLogRecord(lr); err != nil {
+	if _, err := p.processLogRecord(t.Context(), lr); err != nil {
 		t.Fatalf("processLogRecord: %v", err)
 	}
 
@@ -281,7 +281,7 @@ func TestSignVerifyEdDSA(t *testing.T) {
 	lr.Attributes().PutStr("audit.actor.id", "svc-1")
 	lr.Attributes().PutStr("audit.action", "READ")
 
-	if err := p.processLogRecord(lr); err != nil {
+	if _, err := p.processLogRecord(t.Context(), lr); err != nil {
 		t.Fatalf("processLogRecord: %v", err)
 	}
 
@@ -320,7 +320,7 @@ func TestSignWrongKeyTypeRSA(t *testing.T) {
 	p := newAlgoProcessor(t, AlgorithmES256, &faultyProvider{})
 	lr := plog.NewLogRecord()
 	lr.SetTimestamp(pcommon.Timestamp(1000))
-	err := p.processLogRecord(lr)
+	_, err := p.processLogRecord(t.Context(), lr)
 	if err == nil {
 		t.Error("expected error when ES256 used with nil/wrong key")
 	}
@@ -330,7 +330,7 @@ func TestSignWrongKeyTypeEdDSA(t *testing.T) {
 	p := newAlgoProcessor(t, AlgorithmEdDSA, &faultyProvider{})
 	lr := plog.NewLogRecord()
 	lr.SetTimestamp(pcommon.Timestamp(1000))
-	err := p.processLogRecord(lr)
+	_, err := p.processLogRecord(t.Context(), lr)
 	if err == nil {
 		t.Error("expected error when EdDSA used with nil/wrong key")
 	}
@@ -349,7 +349,7 @@ func TestES256TamperedPayloadDetected(t *testing.T) {
 	lr.SetEventName("original.event")
 	lr.SetTimestamp(pcommon.Timestamp(1000000))
 
-	if err := p.processLogRecord(lr); err != nil {
+	if _, err := p.processLogRecord(t.Context(), lr); err != nil {
 		t.Fatalf("processLogRecord: %v", err)
 	}
 
