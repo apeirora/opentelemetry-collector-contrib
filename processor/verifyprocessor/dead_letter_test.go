@@ -653,6 +653,54 @@ func TestDeadLetterOversizedRecordMemoryBound(t *testing.T) {
 	p.nextConsumer = sink
 	ld := failedLogs("rec-1", strings.Repeat("x", bodySize))
 
+	assertDeadLetterMemoryBound(t, p, sink, store, ld, bodySize, "body")
+}
+
+func TestDeadLetterOversizedScopeMemoryBound(t *testing.T) {
+	const attrSize = 16 << 20
+	store := newMemStorage()
+	p := dlqProc(t, failureModeMark, DeadLetterConfig{MaxEntrySizeBytes: minEntrySizeBytes}, store)
+	sink := &consumertest.LogsSink{}
+	p.nextConsumer = sink
+	ld := failedLogs("rec-1", "small")
+	ld.ResourceLogs().At(0).ScopeLogs().At(0).Scope().Attributes().PutStr("blob", strings.Repeat("s", attrSize))
+
+	assertDeadLetterMemoryBound(t, p, sink, store, ld, attrSize, "scope")
+}
+
+func TestDeadLetterOversizedResourceMemoryBound(t *testing.T) {
+	const attrSize = 16 << 20
+	store := newMemStorage()
+	includeResource := true
+	p := dlqProc(t, failureModeMark, DeadLetterConfig{
+		IncludeResource:   &includeResource,
+		MaxEntrySizeBytes: minEntrySizeBytes,
+	}, store)
+	sink := &consumertest.LogsSink{}
+	p.nextConsumer = sink
+	ld := failedLogs("rec-1", "small")
+	ld.ResourceLogs().At(0).Resource().Attributes().PutStr("blob", strings.Repeat("r", attrSize))
+
+	assertDeadLetterMemoryBound(t, p, sink, store, ld, attrSize, "resource")
+}
+
+func TestDeadLetterOversizedResourceIgnoredWhenExcluded(t *testing.T) {
+	store := newMemStorage()
+	p := dlqProc(t, failureModeMark, DeadLetterConfig{MaxEntrySizeBytes: defaultMaxEntrySizeBytes}, store)
+	ld := failedLogs("rec-1", "small-body")
+	ld.ResourceLogs().At(0).Resource().Attributes().PutStr("blob", strings.Repeat("r", 2<<20))
+
+	require.NoError(t, p.ConsumeLogs(t.Context(), ld))
+
+	entries := decodeEntries(t, store)
+	require.Len(t, entries, 1)
+	assert.False(t, entries[0].Truncated)
+	assert.Contains(t, string(entries[0].Logs), "small-body")
+	assert.NotContains(t, string(entries[0].Logs), "rrrr")
+}
+
+func assertDeadLetterMemoryBound(t *testing.T, p *verifyProcessor, sink *consumertest.LogsSink, store *memStorage, ld plog.Logs, payloadSize int, payloadName string) {
+	t.Helper()
 	runtime.GC()
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
@@ -661,8 +709,8 @@ func TestDeadLetterOversizedRecordMemoryBound(t *testing.T) {
 	require.NoError(t, err)
 
 	grown := after.TotalAlloc - before.TotalAlloc
-	t.Logf("body=%d MiB total_alloc_delta=%d KiB", bodySize>>20, grown>>10)
-	assert.Less(t, grown, uint64(2<<20), "ConsumeLogs must not allocate near the body size when dead-lettering")
+	t.Logf("%s=%d MiB total_alloc_delta=%d KiB", payloadName, payloadSize>>20, grown>>10)
+	assert.Less(t, grown, uint64(2<<20), "ConsumeLogs must not allocate near the oversized payload size when dead-lettering")
 	assert.Equal(t, 1, sink.LogRecordCount())
 	entries := decodeEntries(t, store)
 	require.Len(t, entries, 1)

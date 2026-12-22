@@ -11,18 +11,25 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"go.opentelemetry.io/collector/component"
 	"go.opentelemetry.io/collector/consumer/consumererror"
 	"go.opentelemetry.io/collector/extension/xextension/storage"
+	"go.opentelemetry.io/collector/pdata/pcommon"
 	"go.opentelemetry.io/collector/pdata/plog"
 	"go.opentelemetry.io/collector/pipeline"
 	"go.opentelemetry.io/collector/processor"
 	"go.uber.org/zap"
 )
 
-const deadLetterStorageClient = "dead_letter"
+const (
+	deadLetterStorageClient = "dead_letter"
+	deadLetterIndexSegment  = "index/"
+	deadLetterIDKeyPart     = "id-"
+	deadLetterHashBytes     = 16
+)
 
 var (
 	errDeadLetterClient   = errors.New("dead letter storage client is not started")
@@ -42,6 +49,16 @@ type deadLetterEntry struct {
 	RecordedAt    string          `json:"recorded_at"`
 	Truncated     bool            `json:"truncated,omitempty"`
 	Logs          json.RawMessage `json:"logs,omitempty"`
+}
+
+type deadLetterIndexEntry struct {
+	RecordedAt  string `json:"recorded_at"`
+	Key         string `json:"key"`
+	Reason      string `json:"reason"`
+	FailureMode string `json:"failure_mode"`
+	LogID       string `json:"log_id,omitempty"`
+	Stream      string `json:"stream,omitempty"`
+	SizeBytes   int    `json:"size_bytes"`
 }
 
 func deadLetterStorageName(pipelineID pipeline.ID) string {
@@ -119,8 +136,65 @@ func (p *verifyProcessor) writeDeadLetter(
 		return err
 	}
 	seq := p.dlqSeq.Add(1)
-	key := fmt.Sprintf("%s%s-%020d-%08d", dl.KeyPrefix, p.dlqInstance, now.UnixNano(), seq)
-	return p.storageClient.Set(ctx, key, payload)
+	stream := ""
+	if dl.PartitionByStream {
+		stream = deadLetterStreamID(rl.Resource())
+	}
+	suffix := dl.keySuffix(p.dlqInstance, now, seq, stream, logID)
+	key := dl.KeyPrefix + suffix
+	if !dl.MaintainIndex {
+		return p.storageClient.Set(ctx, key, payload)
+	}
+	index, err := json.Marshal(deadLetterIndexEntry{
+		RecordedAt:  now.Format(time.RFC3339Nano),
+		Key:         key,
+		Reason:      fail.reason,
+		FailureMode: p.config.FailureMode,
+		LogID:       logID,
+		Stream:      stream,
+		SizeBytes:   len(payload),
+	})
+	if err != nil {
+		return consumererror.NewPermanent(fmt.Errorf("marshal dead letter index entry: %w", err))
+	}
+	return p.storageClient.Batch(ctx,
+		storage.SetOperation(key, payload),
+		storage.SetOperation(dl.KeyPrefix+deadLetterIndexSegment+suffix, index),
+	)
+}
+
+func (dl DeadLetterConfig) keySuffix(instance string, now time.Time, seq uint64, stream, logID string) string {
+	name := fmt.Sprintf("%s-%020d-%08d", instance, now.UnixNano(), seq)
+	if dl.DeduplicateByRecordID && logID != "" {
+		name = deadLetterIDKeyPart + shortHash([]byte(logID))
+	}
+	if dl.PartitionByStream {
+		return stream + "/" + name
+	}
+	return name
+}
+
+func shortHash(data []byte) string {
+	return hex.EncodeToString(sha256Sum(data)[:deadLetterHashBytes])
+}
+
+func deadLetterStreamID(res pcommon.Resource) string {
+	attrs := res.Attributes()
+	keys := make([]string, 0, attrs.Len())
+	attrs.Range(func(k string, _ pcommon.Value) bool {
+		if !strings.HasPrefix(k, attrVerificationPrefix) {
+			keys = append(keys, k)
+		}
+		return true
+	})
+	slices.Sort(keys)
+	var buf []byte
+	for _, k := range keys {
+		v, _ := attrs.Get(k)
+		value := v.AsString()
+		buf = fmt.Appendf(buf, "%d:%s|%s|%d:%s|", len(k), k, v.Type(), len(value), value)
+	}
+	return shortHash(buf)
 }
 
 // deadLetterWriteErrors collects dead letter write failures for one batch so
@@ -198,8 +272,8 @@ func buildDeadLetterPayload(
 	}
 	includeRecord := dl.includeRecord()
 	includeResource := dl.includeResource()
-	recordTooLarge := includeRecord && (&plog.ProtoMarshaler{}).LogRecordSize(lr) > maxBytes
-	if recordTooLarge {
+	snapshotTooLarge := (includeRecord || includeResource) && snapshotLogsTooLarge(rl, sl, lr, includeResource, includeRecord, maxBytes)
+	if snapshotTooLarge {
 		entry.Truncated = true
 	} else if includeRecord || includeResource {
 		logsJSON, err := snapshotLogs(rl, sl, lr, includeResource, includeRecord)
@@ -228,6 +302,63 @@ func buildDeadLetterPayload(
 		return nil, deadLetterEntryTooLarge(len(payload), maxBytes)
 	}
 	return payload, nil
+}
+
+func snapshotLogsTooLarge(rl plog.ResourceLogs, sl plog.ScopeLogs, lr plog.LogRecord, includeResource, includeRecord bool, maxBytes int) bool {
+	size := 0
+	if includeResource {
+		size += len(rl.SchemaUrl())
+		if size > maxBytes || mapSizeExceeds(rl.Resource().Attributes(), maxBytes, &size) {
+			return true
+		}
+	}
+	if includeRecord {
+		scope := sl.Scope()
+		size += len(sl.SchemaUrl()) + len(scope.Name()) + len(scope.Version())
+		if size > maxBytes || mapSizeExceeds(scope.Attributes(), maxBytes, &size) {
+			return true
+		}
+		size += (&plog.ProtoMarshaler{}).LogRecordSize(lr)
+	}
+	return size > maxBytes
+}
+
+func mapSizeExceeds(attrs pcommon.Map, maxBytes int, size *int) bool {
+	exceeded := false
+	attrs.Range(func(k string, v pcommon.Value) bool {
+		*size += len(k) + valueSize(v)
+		if *size > maxBytes {
+			exceeded = true
+			return false
+		}
+		return true
+	})
+	return exceeded
+}
+
+func valueSize(v pcommon.Value) int {
+	switch v.Type() {
+	case pcommon.ValueTypeStr:
+		return len(v.Str())
+	case pcommon.ValueTypeBytes:
+		return v.Bytes().Len()
+	case pcommon.ValueTypeMap:
+		size := 0
+		v.Map().Range(func(k string, nested pcommon.Value) bool {
+			size += len(k) + valueSize(nested)
+			return true
+		})
+		return size
+	case pcommon.ValueTypeSlice:
+		size := 0
+		vals := v.Slice()
+		for i := 0; i < vals.Len(); i++ {
+			size += valueSize(vals.At(i))
+		}
+		return size
+	default:
+		return 1
+	}
 }
 
 func snapshotLogs(rl plog.ResourceLogs, sl plog.ScopeLogs, lr plog.LogRecord, includeResource, includeRecord bool) ([]byte, error) {

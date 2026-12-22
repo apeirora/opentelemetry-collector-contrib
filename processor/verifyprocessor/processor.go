@@ -155,6 +155,8 @@ type verifyProcessor struct {
 	storageClient storage.Client
 	dlqSeq        atomic.Uint64
 	dlqInstance   string
+	sweepCancel   context.CancelFunc
+	sweepDone     chan struct{}
 }
 
 func newProcessor(ctx context.Context, cfg *Config, nextConsumer consumer.Logs, settings processor.Settings) (*verifyProcessor, error) {
@@ -191,11 +193,22 @@ func (p *verifyProcessor) Start(ctx context.Context, host component.Host) error 
 	if err != nil {
 		return fmt.Errorf("dead letter storage: %w", err)
 	}
+	if p.config.DeadLetter.TTL <= 0 {
+		p.storageClient = client
+		return nil
+	}
+	walker, ok := client.(storage.Walker)
+	if !ok {
+		closeErr := client.Close(ctx)
+		return errors.Join(fmt.Errorf("dead letter storage: %w", errDeadLetterNoWalker), closeErr)
+	}
 	p.storageClient = client
+	p.startDeadLetterSweeper(ctx, walker)
 	return nil
 }
 
 func (p *verifyProcessor) Shutdown(ctx context.Context) error {
+	p.stopDeadLetterSweeper()
 	if p.storageClient == nil {
 		return nil
 	}
