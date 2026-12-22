@@ -272,8 +272,8 @@ func buildDeadLetterPayload(
 	}
 	includeRecord := dl.includeRecord()
 	includeResource := dl.includeResource()
-	recordTooLarge := includeRecord && (&plog.ProtoMarshaler{}).LogRecordSize(lr) > maxBytes
-	if recordTooLarge {
+	snapshotTooLarge := (includeRecord || includeResource) && snapshotLogsTooLarge(rl, sl, lr, includeResource, includeRecord, maxBytes)
+	if snapshotTooLarge {
 		entry.Truncated = true
 	} else if includeRecord || includeResource {
 		logsJSON, err := snapshotLogs(rl, sl, lr, includeResource, includeRecord)
@@ -302,6 +302,63 @@ func buildDeadLetterPayload(
 		return nil, deadLetterEntryTooLarge(len(payload), maxBytes)
 	}
 	return payload, nil
+}
+
+func snapshotLogsTooLarge(rl plog.ResourceLogs, sl plog.ScopeLogs, lr plog.LogRecord, includeResource, includeRecord bool, maxBytes int) bool {
+	size := 0
+	if includeResource {
+		size += len(rl.SchemaUrl())
+		if size > maxBytes || mapSizeExceeds(rl.Resource().Attributes(), maxBytes, &size) {
+			return true
+		}
+	}
+	if includeRecord {
+		scope := sl.Scope()
+		size += len(sl.SchemaUrl()) + len(scope.Name()) + len(scope.Version())
+		if size > maxBytes || mapSizeExceeds(scope.Attributes(), maxBytes, &size) {
+			return true
+		}
+		size += (&plog.ProtoMarshaler{}).LogRecordSize(lr)
+	}
+	return size > maxBytes
+}
+
+func mapSizeExceeds(attrs pcommon.Map, maxBytes int, size *int) bool {
+	exceeded := false
+	attrs.Range(func(k string, v pcommon.Value) bool {
+		*size += len(k) + valueSize(v)
+		if *size > maxBytes {
+			exceeded = true
+			return false
+		}
+		return true
+	})
+	return exceeded
+}
+
+func valueSize(v pcommon.Value) int {
+	switch v.Type() {
+	case pcommon.ValueTypeStr:
+		return len(v.Str())
+	case pcommon.ValueTypeBytes:
+		return v.Bytes().Len()
+	case pcommon.ValueTypeMap:
+		size := 0
+		v.Map().Range(func(k string, nested pcommon.Value) bool {
+			size += len(k) + valueSize(nested)
+			return true
+		})
+		return size
+	case pcommon.ValueTypeSlice:
+		size := 0
+		vals := v.Slice()
+		for i := 0; i < vals.Len(); i++ {
+			size += valueSize(vals.At(i))
+		}
+		return size
+	default:
+		return 1
+	}
 }
 
 func snapshotLogs(rl plog.ResourceLogs, sl plog.ScopeLogs, lr plog.LogRecord, includeResource, includeRecord bool) ([]byte, error) {
